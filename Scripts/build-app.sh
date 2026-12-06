@@ -30,11 +30,11 @@ cp "${ROOT_DIR}/Resources/Info.plist" "${CONTENTS_DIR}/Info.plist"
 BIN_DIR="$(dirname "${BIN_PATH}")"
 find "${BIN_DIR}" -maxdepth 1 -name "*.bundle" -exec cp -R {} "${RESOURCES_DIR}/" \;
 
-# Prefer developer signing identity when keychain is unlocked so TCC permissions
-# (Microphone & Accessibility) stay stable across rebuilds; fall back to ad-hoc.
+# Prefer developer signing identity (by SHA-1 to avoid ambiguity across keychains)
+# when unlocked so TCC permissions (Microphone & Accessibility) survive rebuilds.
 SIGN_IDENTITY="${LIPSYNC_SIGN_IDENTITY:-}"
 if [[ -z "${SIGN_IDENTITY}" ]]; then
-    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}' || true)"
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development:/ {print $2; exit}' || true)"
 fi
 
 if [[ -n "${SIGN_IDENTITY}" ]]; then
@@ -42,6 +42,8 @@ if [[ -n "${SIGN_IDENTITY}" ]]; then
     if ! codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}" 2>/dev/null; then
         echo "==> Developer signing unavailable (keychain likely locked over SSH); using ad-hoc signature..."
         codesign --force --deep --sign - "${APP_BUNDLE}"
+        echo "==> Note: ad-hoc rebuilds change cdhash; if Accessibility stops working, run:"
+        echo "    tccutil reset Accessibility com.jakobevangelista.lipsync"
     fi
 else
     echo "==> Code signing ad-hoc..."
