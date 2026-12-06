@@ -8,6 +8,8 @@
     <string>LipSync</string>
     <key>CFBundleExecutable</key>
     <string>LipSync</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.jakobevangelista.lipsync</string>
     <key>CFBundleInfoDictionaryVersion</key>

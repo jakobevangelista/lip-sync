@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="Resources/AppIcon.png" width="128" height="128" alt="LipSync app icon">
+</p>
+
 # LipSync
 
 A lightweight, native macOS menu-bar dictation app that syncs your voice straight to your keyboard. Hit `⌘⇧S`, speak, hit `⌘⇧S` again, and LipSync transcribes locally on the Apple Neural Engine (ANE) and types the text right at your cursor.
