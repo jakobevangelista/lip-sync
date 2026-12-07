@@ -108,6 +108,11 @@ struct LipSyncCoreTests {
             normalizeAudioEnabled: false,
             neuralDenoiseEnabled: true,
             preferredInputDeviceUID: "BuiltInMicrophoneDevice",
+            vocabularyBoostingEnabled: false,
+            vocabularyTerms: [
+                VocabularyEntry(term: "Inngest", aliases: ["in gist", "ingest"]),
+                VocabularyEntry(term: "T3 Code", aliases: ["t three code"]),
+            ],
             cleanupMode: .appleIntelligence,
             customCleanupInstructions: "Be concise.",
             replacements: [WordReplacement(from: "t3 code", to: "T3 Code")]
@@ -115,6 +120,59 @@ struct LipSyncCoreTests {
         store.save(custom)
 
         #expect(store.load() == custom)
+    }
+
+    @Test("Vocabulary alias and CLI spec parsing works cleanly")
+    func vocabularyParsing() {
+        #expect(
+            VocabularyEntry.parseAliases(" in gist, ingest , In Gist , ") == ["in gist", "ingest"]
+        )
+
+        let parsed = VocabularyEntry.parseCLIList("Inngest:in gist, ingest; LipSync: lip sync; Futsal")
+        #expect(parsed.count == 3)
+        #expect(parsed[0].term == "Inngest")
+        #expect(parsed[0].aliases == ["in gist", "ingest"])
+        #expect(parsed[1].term == "LipSync")
+        #expect(parsed[1].aliases == ["lip sync"])
+        #expect(parsed[2].term == "Futsal")
+        #expect(parsed[2].aliases.isEmpty)
+    }
+
+    @Test("Streaming flag identifies live models accurately")
+    func streamingModelFlag() {
+        #expect(ModelOption.parakeetUnified.isStreaming)
+        #expect(!ModelOption.parakeetUltra.isStreaming)
+        #expect(!ModelOption.bark3Clean.isStreaming)
+        #expect(!ModelOption.phonon25.isStreaming)
+        #expect(!ModelOption.parakeetV3.isStreaming)
+    }
+
+    @Test("Legacy history JSON decodes cleanly with new streaming and boosted fields defaulted")
+    func legacyHistoryBackwardsCompatibility() throws {
+        let legacyJSON = """
+        [
+          {
+            "audioDuration": 5.2,
+            "cleanupMode": "light",
+            "cleanupTime": 0.001,
+            "createdAt": "2026-12-05T03:38:41Z",
+            "denoised": false,
+            "id": "EC249C49-F07B-41A7-9BA2-AA9E159DE4EB",
+            "modelID": "parakeet-ultra",
+            "modelName": "Parakeet Ultra",
+            "processingTime": 0.06,
+            "rawText": "Hello world",
+            "text": "Hello world"
+          }
+        ]
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode([TranscriptRecord].self, from: Data(legacyJSON.utf8))
+        #expect(decoded.count == 1)
+        #expect(decoded[0].streamed == false)
+        #expect(decoded[0].boostedTerms.isEmpty)
+        #expect(decoded[0].text == "Hello world")
     }
 
     @Test("HistoryStore saves, reloads, and enforces max entry cap")

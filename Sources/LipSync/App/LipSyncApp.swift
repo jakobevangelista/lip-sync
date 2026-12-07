@@ -23,17 +23,30 @@ enum LipSyncLauncher {
                 modelArg = .defaultModel
             }
             let denoise = args.contains("--denoise")
+            let vocabEntries: [VocabularyEntry]
+            if let vocabIndex = args.firstIndex(of: "--vocab"),
+               args.indices.contains(vocabIndex + 1)
+            {
+                vocabEntries = VocabularyEntry.parseCLIList(args[vocabIndex + 1])
+            } else {
+                vocabEntries = []
+            }
 
-            runSelfTest(wavPath: wavPath, model: modelArg, denoise: denoise)
+            runSelfTest(wavPath: wavPath, model: modelArg, denoise: denoise, vocabTerms: vocabEntries)
             return
         }
 
         LipSyncApp.main()
     }
 
-    private static func runSelfTest(wavPath: String?, model: ModelOption, denoise: Bool) {
+    private static func runSelfTest(
+        wavPath: String?,
+        model: ModelOption,
+        denoise: Bool,
+        vocabTerms: [VocabularyEntry]
+    ) {
         guard let wavPath else {
-            fputs("usage: LipSync --self-test <audio-file> [--model parakeet-ultra|bark3-clean|phonon-2.5|parakeet-v3] [--denoise]\n", stderr)
+            fputs("usage: LipSync --self-test <audio-file> [--model parakeet-unified|parakeet-ultra|bark3-clean|phonon-2.5|parakeet-v3] [--denoise] [--vocab \"Term:alias1,alias2;Term2\"]\n", stderr)
             exit(2)
         }
 
@@ -52,9 +65,19 @@ enum LipSyncLauncher {
                     fflush(stdout)
                 }
 
+                if !vocabTerms.isEmpty {
+                    print("Configuring CTC 110M vocabulary boosting for \(vocabTerms.count) term(s)...")
+                    fflush(stdout)
+                    try await engine.configureVocabulary(enabled: true, terms: vocabTerms) { progress in
+                        let pct = Int((progress.fraction * 100).rounded())
+                        print("[\(pct)%] \(progress.statusText)")
+                        fflush(stdout)
+                    }
+                }
+
                 let fileURL = URL(fileURLWithPath: wavPath)
                 let result: TranscriptionOutput
-                if denoise {
+                if denoise && !model.isStreaming {
                     print("Running LocalVQE neural denoiser...")
                     fflush(stdout)
                     let enhancer = AudioEnhancer()
@@ -71,9 +94,13 @@ enum LipSyncLauncher {
                 let rtf = String(format: "%.1f", result.realTimeFactor)
 
                 print("TRANSCRIPT: \(result.text)")
+                if !result.boostedTerms.isEmpty {
+                    print("BOOSTED: \(result.boostedTerms.joined(separator: ", "))")
+                }
                 print(
                     String(
-                        format: "AUDIO: %.2fs | INFERENCE: %dms | SPEED: %@x realtime | CONFIDENCE: %.3f",
+                        format: "MODE: %@ | AUDIO: %.2fs | FINALIZE/INFERENCE: %dms | SPEED: %@x realtime | CONFIDENCE: %.3f",
+                        result.streamed ? "streaming" : "batch",
                         result.audioDuration,
                         ms,
                         rtf,

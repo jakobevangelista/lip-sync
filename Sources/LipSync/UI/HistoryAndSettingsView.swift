@@ -4,6 +4,7 @@ import SwiftUI
 
 public enum MainWindowTab: String, CaseIterable, Identifiable {
     case history = "History"
+    case vocabulary = "Vocabulary"
     case cleanup = "Cleanup"
     case models = "Models"
     case general = "General"
@@ -13,6 +14,7 @@ public enum MainWindowTab: String, CaseIterable, Identifiable {
     public var iconName: String {
         switch self {
         case .history: return "clock.arrow.circlepath"
+        case .vocabulary: return "text.book.closed"
         case .cleanup: return "sparkles"
         case .models: return "cpu"
         case .general: return "gearshape"
@@ -37,12 +39,9 @@ public struct HistoryAndSettingsView: View {
                         Text(tab.rawValue)
                         Spacer()
                         if tab == .history && !coordinator.history.isEmpty {
-                            Text("\(coordinator.history.count)")
-                                .font(.caption2.monospacedDigit())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Color.secondary.opacity(0.16))
-                                .clipShape(Capsule())
+                            sidebarCount(coordinator.history.count)
+                        } else if tab == .vocabulary && !coordinator.preferences.vocabularyTerms.isEmpty {
+                            sidebarCount(coordinator.preferences.vocabularyTerms.count)
                         }
                     }
                 } icon: {
@@ -51,12 +50,14 @@ public struct HistoryAndSettingsView: View {
                 .tag(tab)
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 155, ideal: 175, max: 210)
+            .navigationSplitViewColumnWidth(min: 160, ideal: 180, max: 215)
         } detail: {
             Group {
                 switch selectedTab {
                 case .history:
                     HistoryTabView(coordinator: coordinator)
+                case .vocabulary:
+                    VocabularyTabView(coordinator: coordinator)
                 case .cleanup:
                     CleanupTabView(coordinator: coordinator)
                 case .models:
@@ -72,6 +73,15 @@ public struct HistoryAndSettingsView: View {
             coordinator.permissions.refresh()
             coordinator.refreshInputDevices()
         }
+    }
+
+    private func sidebarCount(_ count: Int) -> some View {
+        Text("\(count)")
+            .font(.caption2.monospacedDigit())
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Color.secondary.opacity(0.16))
+            .clipShape(Capsule())
     }
 }
 
@@ -91,6 +101,7 @@ private struct HistoryTabView: View {
             record.text.localizedCaseInsensitiveContains(q)
                 || record.rawText.localizedCaseInsensitiveContains(q)
                 || record.modelName.localizedCaseInsensitiveContains(q)
+                || record.boostedTerms.contains(where: { $0.localizedCaseInsensitiveContains(q) })
         }
     }
 
@@ -190,10 +201,16 @@ private struct HistoryTabView: View {
                     .foregroundStyle(.secondary)
 
                 chip(record.modelName)
+                if record.streamed {
+                    chip("Live", tint: .cyan)
+                }
                 chip(String(format: "%.1fs → %@", record.audioDuration, record.latencyLabel))
 
                 if record.denoised {
                     chip("Denoised", tint: .teal)
+                }
+                if !record.boostedTerms.isEmpty {
+                    chip("Boosted: \(record.boostedTerms.joined(separator: ", "))", tint: .indigo)
                 }
                 if record.wasModifiedByCleanup {
                     Button {
@@ -262,17 +279,136 @@ private struct HistoryTabView: View {
     }
 }
 
+// MARK: - Vocabulary Tab (Decoder-Level CTC Boosting)
+
+private struct VocabularyTabView: View {
+    @Bindable var coordinator: DictationCoordinator
+    @State private var newTerm = ""
+    @State private var newAliases = ""
+
+    var body: some View {
+        Form {
+            Section("Decoder-Level Acoustic Boosting (CTC 110M)") {
+                Toggle(isOn: $coordinator.preferences.vocabularyBoostingEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Enable CTC acoustic vocabulary boosting")
+                            if coordinator.isPreparingVocabulary {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else if coordinator.isVocabularyReady {
+                                Text("Active")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.green.opacity(0.15))
+                                    .foregroundStyle(.green)
+                                    .clipShape(Capsule())
+                            } else if CtcVocabularyCache.isCached {
+                                Text("Cached")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.secondary.opacity(0.15))
+                                    .foregroundStyle(.secondary)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        Text("Scores your custom names, projects, and jargon against audio log-probabilities using NVIDIA's 110M CTC word spotter (~130 MB). Works with both live Parakeet Unified and batch models.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let status = coordinator.vocabularyStatusText {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let error = coordinator.vocabularyError {
+                    Text("Vocabulary booster error: \(error)")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            Section("Boosted Terms") {
+                if coordinator.preferences.vocabularyTerms.isEmpty {
+                    Text("Add project names, libraries, or proper nouns (e.g. Inngest, T3 Code, futsal, Ball Knowledge) so LipSync recognizes them from your voice.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(coordinator.preferences.vocabularyTerms) { entry in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.term)
+                                    .font(.body.weight(.medium))
+                                if !entry.aliases.isEmpty {
+                                    Text("Sounds like: \(entry.aliases.joined(separator: ", "))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                coordinator.removeVocabularyTerm(id: entry.id)
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("Term (e.g. Inngest)", text: $newTerm)
+                            .textFieldStyle(.roundedBorder)
+                        TextField("Optional sounds-like aliases (e.g. in gist, ingest)", text: $newAliases)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Add") {
+                            coordinator.addVocabularyTerm(term: newTerm, aliasesRaw: newAliases)
+                            newTerm = ""
+                            newAliases = ""
+                        }
+                        .disabled(newTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    Text("Terms shorter than 3 characters are skipped by CTC to avoid false positives. For exact casing tweaks on short words, use Custom Word Replacements in Cleanup.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 4)
+            }
+        }
+        .formStyle(.grouped)
+        .id(coordinator.cacheRefreshToken)
+    }
+}
+
 // MARK: - Cleanup Tab
 
 private struct CleanupTabView: View {
     @Bindable var coordinator: DictationCoordinator
     @State private var newFrom = ""
     @State private var newTo = ""
-    @State private var sampleInput = "Um, this is a a test of lip sync in T3 code."
+    @State private var sampleInput = "Um, this is a a test of lip sync in, uh, t3 code."
 
     var body: some View {
         Form {
-            Section("Audio Preprocessing (Before Speech Model)") {
+            Section("Audio Preprocessing (Batch Models)") {
+                if coordinator.preferences.selectedModel.isStreaming {
+                    Text("Note: Parakeet Unified streams live directly from your mic; silence trimming and LocalVQE apply when using batch models (Parakeet Ultra, Bark 3.0 Clean, Phonon-2.5, TDT v3).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Toggle(isOn: $coordinator.preferences.trimSilenceEnabled) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Trim leading & trailing silence")
@@ -375,7 +511,7 @@ private struct CleanupTabView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section("Custom Word Replacements") {
+            Section("Custom Word Replacements (Post-ASR Find & Replace)") {
                 ForEach(coordinator.preferences.replacements) { rule in
                     HStack(spacing: 8) {
                         Text(rule.from)
@@ -479,6 +615,9 @@ private struct ModelsTabView: View {
                 Text(model.displayName)
                     .font(.headline)
 
+                if model.isStreaming {
+                    badge("LIVE", color: .cyan)
+                }
                 if isActive {
                     badge("Active", color: .accentColor)
                 }

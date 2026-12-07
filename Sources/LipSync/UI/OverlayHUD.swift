@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Non-activating floating glass HUD panel that displays live mic levels and transcription
-/// progress without ever stealing keyboard focus from the target application.
+/// Non-activating floating glass HUD panel that displays live mic levels, rolling streaming
+/// partials (when using Parakeet Unified), and completion toasts without ever stealing focus.
 @MainActor
 public final class OverlayHUDController {
     private let panel: NonActivatingHUDPanel
@@ -75,8 +75,8 @@ public final class OverlayHUDController {
         guard let screen else { return }
 
         let fittingSize = hostingView.fittingSize
-        let width = max(220, min(fittingSize.width + 8, 460))
-        let height = max(44, fittingSize.height)
+        let width = max(220, min(fittingSize.width + 8, 520))
+        let height = max(44, min(fittingSize.height + 2, 110))
         let visible = screen.visibleFrame
         let originX = visible.midX - (width / 2)
         let originY = visible.minY + 34
@@ -93,11 +93,18 @@ private final class NonActivatingHUDPanel: NSPanel {
 private struct OverlayHUDView: View {
     let coordinator: DictationCoordinator
 
+    private var hasLivePreview: Bool {
+        if case .listening = coordinator.state {
+            return !coordinator.livePartialTranscript.isEmpty
+        }
+        return false
+    }
+
     var body: some View {
         Group {
             switch coordinator.state {
             case .listening:
-                listeningPill
+                listeningView
             case .transcribing:
                 transcribingPill
             case .idle, .loadingModel:
@@ -109,56 +116,74 @@ private struct OverlayHUDView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, hasLivePreview ? 11 : 10)
         .background(
             HUDVisualEffectBackground()
-                .clipShape(Capsule())
+                .clipShape(RoundedRectangle(cornerRadius: hasLivePreview ? 16 : 24, style: .continuous))
         )
         .overlay(
-            Capsule()
+            RoundedRectangle(cornerRadius: hasLivePreview ? 16 : 24, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
         )
         .fixedSize()
     }
 
-    private var listeningPill: some View {
-        HStack(spacing: 12) {
-            Circle()
-                .fill(Color.red)
-                .frame(width: 9, height: 9)
-                .shadow(color: .red.opacity(0.7), radius: 4)
+    private var listeningView: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 12) {
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 9, height: 9)
+                    .shadow(color: .red.opacity(0.7), radius: 4)
 
-            WaveformBarsView(levels: coordinator.levelHistory)
-                .frame(width: 82, height: 22)
+                WaveformBarsView(levels: coordinator.levelHistory)
+                    .frame(width: 82, height: 22)
 
-            Text(formattedDuration(coordinator.elapsedSeconds))
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.primary)
+                Text(formattedDuration(coordinator.elapsedSeconds))
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.primary)
 
-            if coordinator.preferences.neuralDenoiseEnabled {
-                Text("VQE")
-                    .font(.system(size: 9, weight: .bold))
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1.5)
-                    .background(Color.teal.opacity(0.22))
-                    .foregroundStyle(.teal)
-                    .clipShape(Capsule())
-            }
+                if coordinator.activeModel?.isStreaming == true {
+                    Text("LIVE")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.cyan.opacity(0.2))
+                        .foregroundStyle(.cyan)
+                        .clipShape(Capsule())
+                } else if coordinator.preferences.neuralDenoiseEnabled {
+                    Text("VQE")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1.5)
+                        .background(Color.teal.opacity(0.22))
+                        .foregroundStyle(.teal)
+                        .clipShape(Capsule())
+                }
 
-            Text("⌘⇧S · Esc")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-
-            Button {
-                coordinator.cancelDictation()
-                coordinator.openMainWindow(tab: .history)
-            } label: {
-                Image(systemName: "slider.horizontal.3")
+                Text("⌘⇧S · Esc")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
+
+                Button {
+                    coordinator.cancelDictation()
+                    coordinator.openMainWindow(tab: .history)
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Open LipSync History & Settings (⌥⌘⇧S)")
             }
-            .buttonStyle(.plain)
-            .help("Open LipSync History & Settings (⌥⌘⇧S)")
+
+            if !coordinator.livePartialTranscript.isEmpty {
+                Text(rollingTail(coordinator.livePartialTranscript))
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(.primary.opacity(0.9))
+                    .lineLimit(2)
+                    .frame(maxWidth: 440, alignment: .leading)
+            }
         }
     }
 
@@ -166,7 +191,7 @@ private struct OverlayHUDView: View {
         HStack(spacing: 10) {
             ProgressView()
                 .controlSize(.small)
-            Text("Transcribing…")
+            Text(coordinator.activeModel?.isStreaming == true ? "Finalizing…" : "Transcribing…")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.primary)
         }
@@ -182,6 +207,16 @@ private struct OverlayHUDView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
+    }
+
+    private func rollingTail(_ text: String, maxChars: Int = 110) -> String {
+        guard text.count > maxChars else { return text }
+        let start = text.index(text.endIndex, offsetBy: -maxChars)
+        let tail = String(text[start...]).trimmingCharacters(in: .whitespaces)
+        if let firstSpace = tail.firstIndex(of: " "), tail.distance(from: tail.startIndex, to: firstSpace) < 16 {
+            return "…" + tail[firstSpace...]
+        }
+        return "…" + tail
     }
 
     private func iconName(for kind: HUDNotice.Kind) -> String {

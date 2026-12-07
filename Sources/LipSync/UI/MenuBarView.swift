@@ -241,6 +241,15 @@ public struct MenuBarView: View {
                                 Text(model.displayName)
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(.primary)
+                                if model.isStreaming {
+                                    Text("Live")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.cyan.opacity(0.18))
+                                        .foregroundStyle(.cyan)
+                                        .clipShape(Capsule())
+                                }
                                 if model.isCachedLocally {
                                     Text("Cached")
                                         .font(.system(size: 9, weight: .medium))
@@ -306,11 +315,20 @@ public struct MenuBarView: View {
             }
 
             HStack(spacing: 12) {
-                Toggle("Noise cleanup", isOn: $coordinator.preferences.neuralDenoiseEnabled)
+                Toggle("Vocab boost", isOn: $coordinator.preferences.vocabularyBoostingEnabled)
                     .font(.caption)
                     .toggleStyle(.checkbox)
 
                 Spacer()
+
+                Button {
+                    openMainWindow(.vocabulary)
+                } label: {
+                    Text("\(coordinator.preferences.vocabularyTerms.count) terms")
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
 
                 Button {
                     openMainWindow(.cleanup)

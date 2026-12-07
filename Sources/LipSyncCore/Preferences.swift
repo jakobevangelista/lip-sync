@@ -56,6 +56,10 @@ public struct LipSyncPreferences: Equatable, Sendable {
     /// `nil` means follow the macOS System Default input device.
     public var preferredInputDeviceUID: String?
 
+    // Decoder-level acoustic vocabulary boosting (CTC 110M)
+    public var vocabularyBoostingEnabled: Bool
+    public var vocabularyTerms: [VocabularyEntry]
+
     // Transcript cleanup
     public var cleanupMode: TranscriptCleanupMode
     public var customCleanupInstructions: String
@@ -71,6 +75,8 @@ public struct LipSyncPreferences: Equatable, Sendable {
         normalizeAudioEnabled: Bool = true,
         neuralDenoiseEnabled: Bool = false,
         preferredInputDeviceUID: String? = nil,
+        vocabularyBoostingEnabled: Bool = true,
+        vocabularyTerms: [VocabularyEntry] = VocabularyEntry.defaults,
         cleanupMode: TranscriptCleanupMode = .light,
         customCleanupInstructions: String = "",
         replacements: [WordReplacement] = WordReplacement.defaults
@@ -84,6 +90,8 @@ public struct LipSyncPreferences: Equatable, Sendable {
         self.normalizeAudioEnabled = normalizeAudioEnabled
         self.neuralDenoiseEnabled = neuralDenoiseEnabled
         self.preferredInputDeviceUID = preferredInputDeviceUID
+        self.vocabularyBoostingEnabled = vocabularyBoostingEnabled
+        self.vocabularyTerms = vocabularyTerms
         self.cleanupMode = cleanupMode
         self.customCleanupInstructions = customCleanupInstructions
         self.replacements = replacements
@@ -101,6 +109,8 @@ public final class PreferencesStore: @unchecked Sendable {
         static let normalizeAudioEnabled = "lipsync.normalizeAudioEnabled"
         static let neuralDenoiseEnabled = "lipsync.neuralDenoiseEnabled"
         static let preferredInputDeviceUID = "lipsync.preferredInputDeviceUID"
+        static let vocabularyBoostingEnabled = "lipsync.vocabularyBoostingEnabled"
+        static let vocabularyTerms = "lipsync.vocabularyTerms"
         static let cleanupMode = "lipsync.cleanupMode"
         static let customCleanupInstructions = "lipsync.customCleanupInstructions"
         static let replacements = "lipsync.replacements"
@@ -127,6 +137,16 @@ public final class PreferencesStore: @unchecked Sendable {
         let neuralDenoise = defaults.object(forKey: Key.neuralDenoiseEnabled) as? Bool ?? false
         let inputUID = defaults.string(forKey: Key.preferredInputDeviceUID)
 
+        let vocabEnabled = defaults.object(forKey: Key.vocabularyBoostingEnabled) as? Bool ?? true
+        let vocabTerms: [VocabularyEntry]
+        if let data = defaults.data(forKey: Key.vocabularyTerms),
+           let decoded = try? JSONDecoder().decode([VocabularyEntry].self, from: data)
+        {
+            vocabTerms = decoded
+        } else {
+            vocabTerms = VocabularyEntry.defaults
+        }
+
         let cleanupMode = defaults.string(forKey: Key.cleanupMode)
             .flatMap(TranscriptCleanupMode.init(rawValue:)) ?? .light
         let customInstructions = defaults.string(forKey: Key.customCleanupInstructions) ?? ""
@@ -150,6 +170,8 @@ public final class PreferencesStore: @unchecked Sendable {
             normalizeAudioEnabled: normalizeAudio,
             neuralDenoiseEnabled: neuralDenoise,
             preferredInputDeviceUID: inputUID,
+            vocabularyBoostingEnabled: vocabEnabled,
+            vocabularyTerms: vocabTerms,
             cleanupMode: cleanupMode,
             customCleanupInstructions: customInstructions,
             replacements: replacements
@@ -170,6 +192,11 @@ public final class PreferencesStore: @unchecked Sendable {
             defaults.set(uid, forKey: Key.preferredInputDeviceUID)
         } else {
             defaults.removeObject(forKey: Key.preferredInputDeviceUID)
+        }
+
+        defaults.set(prefs.vocabularyBoostingEnabled, forKey: Key.vocabularyBoostingEnabled)
+        if let data = try? JSONEncoder().encode(prefs.vocabularyTerms) {
+            defaults.set(data, forKey: Key.vocabularyTerms)
         }
 
         defaults.set(prefs.cleanupMode.rawValue, forKey: Key.cleanupMode)

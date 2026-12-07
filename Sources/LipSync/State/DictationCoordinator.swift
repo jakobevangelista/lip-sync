@@ -24,8 +24,9 @@ public struct HUDNotice: Equatable, Identifiable {
 }
 
 /// Main `@Observable` state machine connecting global hotkeys, microphone capture,
-/// optional LocalVQE neural denoising, Core ML Neural Engine transcription,
-/// post-ASR cleanup, keyboard injection, persistent history, and UI surfaces.
+/// live streaming (`Parakeet Unified`) and batch Core ML ANE models, CTC 110M
+/// decoder-level vocabulary boosting, optional LocalVQE denoising, transcript cleanup,
+/// keyboard injection, persistent history, and UI surfaces.
 @MainActor
 @Observable
 public final class DictationCoordinator {
@@ -34,12 +35,17 @@ public final class DictationCoordinator {
     public private(set) var isHotKeyRegistered: Bool = false
     public private(set) var levelHistory: [Float] = Array(repeating: 0.08, count: 14)
     public private(set) var elapsedSeconds: TimeInterval = 0
+    public private(set) var livePartialTranscript: String = ""
     public private(set) var hudNotice: HUDNotice?
     public private(set) var history: [TranscriptRecord] = []
     public private(set) var availableInputDevices: [AudioInputDevice] = []
     public private(set) var isPreparingDenoiser: Bool = false
     public private(set) var isDenoiserReady: Bool = false
     public private(set) var denoiserError: String?
+    public private(set) var isPreparingVocabulary: Bool = false
+    public private(set) var isVocabularyReady: Bool = false
+    public private(set) var vocabularyStatusText: String?
+    public private(set) var vocabularyError: String?
     public private(set) var cacheRefreshToken: Int = 0
     public private(set) var lastError: String?
 
@@ -48,6 +54,11 @@ public final class DictationCoordinator {
             preferencesStore.save(preferences)
             if preferences.neuralDenoiseEnabled && !oldValue.neuralDenoiseEnabled {
                 prepareDenoiserIfEnabled()
+            }
+            if preferences.vocabularyBoostingEnabled != oldValue.vocabularyBoostingEnabled
+                || preferences.vocabularyTerms != oldValue.vocabularyTerms
+            {
+                syncVocabularyToEngine()
             }
         }
     }
@@ -65,8 +76,14 @@ public final class DictationCoordinator {
 
     private var modelLoadTask: Task<Void, Never>?
     private var denoiserLoadTask: Task<Void, Never>?
+    private var vocabularySyncTask: Task<Void, Never>?
     private var elapsedTimerTask: Task<Void, Never>?
     private var noticeDismissTask: Task<Void, Never>?
+
+    private var streamingContinuation: AsyncStream<([Float], Double)>.Continuation?
+    private var streamingConsumerTask: Task<Bool, Never>?
+    private var isCurrentUtteranceStreaming: Bool = false
+
     private var lastPressTimestamp: Date = .distantPast
     private var hasStarted = false
 
@@ -93,14 +110,20 @@ public final class DictationCoordinator {
         switch state {
         case .idle:
             if let activeModel {
-                return "\(activeModel.displayName) ready · ⌘⇧S"
+                let modeLabel = activeModel.isStreaming ? "Live" : "ANE"
+                return "\(activeModel.displayName) (\(modeLabel)) · ⌘⇧S"
             }
             return "Model not loaded"
         case .loadingModel(let progress):
             return progress.statusText
         case .listening:
-            return "Listening… (⌘⇧S to stop)"
+            return activeModel?.isStreaming == true
+                ? "Streaming live… (⌘⇧S to stop)"
+                : "Listening… (⌘⇧S to stop)"
         case .transcribing:
+            if activeModel?.isStreaming == true {
+                return "Finalizing stream…"
+            }
             return preferences.neuralDenoiseEnabled
                 ? "Denoising & transcribing…"
                 : "Transcribing on Neural Engine…"
@@ -157,13 +180,18 @@ public final class DictationCoordinator {
         if preferences.neuralDenoiseEnabled {
             prepareDenoiserIfEnabled()
         }
+        if preferences.vocabularyBoostingEnabled && !preferences.vocabularyTerms.isEmpty {
+            syncVocabularyToEngine()
+        }
     }
 
     public func shutdown() {
         modelLoadTask?.cancel()
         denoiserLoadTask?.cancel()
+        vocabularySyncTask?.cancel()
         elapsedTimerTask?.cancel()
         noticeDismissTask?.cancel()
+        teardownStreamingSession()
         recorder.cancel()
         hotKeyManager.unregisterAll()
         hudController?.hide()
@@ -230,6 +258,57 @@ public final class DictationCoordinator {
         }
     }
 
+    public func syncVocabularyToEngine() {
+        vocabularySyncTask?.cancel()
+        let enabled = preferences.vocabularyBoostingEnabled
+        let terms = preferences.vocabularyTerms
+
+        guard enabled && !terms.isEmpty else {
+            isPreparingVocabulary = false
+            isVocabularyReady = false
+            vocabularyStatusText = nil
+            vocabularyError = nil
+            vocabularySyncTask = Task { [weak self] in
+                guard let self else { return }
+                try? await self.engine.configureVocabulary(enabled: false, terms: [])
+            }
+            return
+        }
+
+        isPreparingVocabulary = true
+        vocabularyError = nil
+        vocabularyStatusText = CtcVocabularyCache.isCached
+            ? "Loading CTC vocabulary booster…"
+            : "Downloading CTC 110M vocabulary booster (~130 MB)…"
+
+        vocabularySyncTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.engine.configureVocabulary(
+                    enabled: enabled,
+                    terms: terms,
+                    onProgress: { [weak self] progress in
+                        Task { @MainActor [weak self] in
+                            self?.vocabularyStatusText = progress.statusText
+                        }
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                self.isPreparingVocabulary = false
+                self.isVocabularyReady = true
+                self.vocabularyStatusText = nil
+                self.vocabularyError = nil
+                self.cacheRefreshToken += 1
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isPreparingVocabulary = false
+                self.isVocabularyReady = false
+                self.vocabularyStatusText = nil
+                self.vocabularyError = error.localizedDescription
+            }
+        }
+    }
+
     public func loadModel(_ model: ModelOption) {
         modelLoadTask?.cancel()
         lastError = nil
@@ -255,6 +334,9 @@ public final class DictationCoordinator {
                 self.state = .idle
                 self.lastError = nil
                 self.cacheRefreshToken += 1
+                if self.preferences.vocabularyBoostingEnabled && !self.preferences.vocabularyTerms.isEmpty {
+                    self.syncVocabularyToEngine()
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 self.state = .idle
@@ -280,9 +362,11 @@ public final class DictationCoordinator {
 
     public func cancelDictation() {
         guard case .listening = state else { return }
+        teardownStreamingSession()
         recorder.cancel()
         hotKeyManager.setCancelHotKeyEnabled(false)
         stopElapsedTimer()
+        livePartialTranscript = ""
         state = .idle
         playFeedbackSound("Bottle", volume: 0.25)
         showNotice(.info, "Dictation cancelled", duration: 1.0)
@@ -312,6 +396,17 @@ public final class DictationCoordinator {
 
     public func removeReplacement(id: UUID) {
         preferences.replacements.removeAll { $0.id == id }
+    }
+
+    public func addVocabularyTerm(term: String, aliasesRaw: String) {
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let aliases = VocabularyEntry.parseAliases(aliasesRaw)
+        preferences.vocabularyTerms.append(VocabularyEntry(term: trimmed, aliases: aliases))
+    }
+
+    public func removeVocabularyTerm(id: UUID) {
+        preferences.vocabularyTerms.removeAll { $0.id == id }
     }
 
     private func handleHotKeyPressed() {
@@ -345,7 +440,7 @@ public final class DictationCoordinator {
     private func startListening() {
         permissions.refresh()
 
-        guard activeModel != nil else {
+        guard let activeModel else {
             loadModel(preferences.selectedModel)
             showNotice(.info, "Loading \(preferences.selectedModel.displayName)…", duration: 2.0)
             return
@@ -368,12 +463,56 @@ public final class DictationCoordinator {
         }
 
         do {
+            teardownStreamingSession()
             levelHistory = Array(repeating: 0.08, count: 14)
             elapsedSeconds = 0
+            livePartialTranscript = ""
             lastError = nil
             clearNotice()
 
-            try recorder.start(preferredDeviceUID: preferences.preferredInputDeviceUID) { [weak self] level in
+            var chunkCallback: (@Sendable ([Float], Double) -> Void)?
+            isCurrentUtteranceStreaming = activeModel.isStreaming
+
+            if activeModel.isStreaming {
+                let (stream, continuation) = AsyncStream<([Float], Double)>.makeStream()
+                streamingContinuation = continuation
+                chunkCallback = { chunk, rate in
+                    continuation.yield((chunk, rate))
+                }
+
+                let asrEngine = engine
+                streamingConsumerTask = Task { [weak self] in
+                    do {
+                        try await asrEngine.beginStreamingSession()
+                        for await (chunk, rate) in stream {
+                            if Task.isCancelled { return false }
+                            let partial = try await asrEngine.pushStreamingChunk(
+                                samples: chunk,
+                                sampleRate: rate
+                            )
+                            await MainActor.run { [weak self] in
+                                guard let self, case .listening = self.state else { return }
+                                let trimmed = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty && trimmed != self.livePartialTranscript {
+                                    let wasEmpty = self.livePartialTranscript.isEmpty
+                                    self.livePartialTranscript = trimmed
+                                    if wasEmpty {
+                                        self.hudController?.show()
+                                    }
+                                }
+                            }
+                        }
+                        return true
+                    } catch {
+                        return false
+                    }
+                }
+            }
+
+            try recorder.start(
+                preferredDeviceUID: preferences.preferredInputDeviceUID,
+                onStreamingChunk: chunkCallback
+            ) { [weak self] level in
                 Task { @MainActor [weak self] in
                     self?.pushAudioLevel(level)
                 }
@@ -386,6 +525,7 @@ public final class DictationCoordinator {
             hudController?.show()
             playFeedbackSound("Tink", volume: 0.35)
         } catch {
+            teardownStreamingSession()
             lastError = error.localizedDescription
             playFeedbackSound("Basso", volume: 0.35)
             showNotice(.error, error.localizedDescription, duration: 3.5)
@@ -402,6 +542,8 @@ public final class DictationCoordinator {
         do {
             recorded = try recorder.stop()
         } catch {
+            teardownStreamingSession()
+            livePartialTranscript = ""
             state = .idle
             showNotice(.info, "No audio captured", duration: 1.4)
             return
@@ -410,10 +552,19 @@ public final class DictationCoordinator {
         guard recorded.duration >= AudioUtils.minimumRecordingDuration,
               AudioUtils.containsAudibleSpeech(samples: recorded.samples16k)
         else {
+            teardownStreamingSession()
+            livePartialTranscript = ""
             state = .idle
             showNotice(.info, "No speech detected", duration: 1.4)
             return
         }
+
+        let usedStreaming = isCurrentUtteranceStreaming
+        let continuation = streamingContinuation
+        let consumerTask = streamingConsumerTask
+        streamingContinuation = nil
+        streamingConsumerTask = nil
+        isCurrentUtteranceStreaming = false
 
         state = .transcribing
         hudController?.show()
@@ -424,35 +575,65 @@ public final class DictationCoordinator {
         Task { [weak self] in
             guard let self else { return }
             do {
-                var samples = recorded.samples16k
-
-                // Step 1: Fast audio preprocessing (trim dead air + gentle normalization).
-                if prefs.trimSilenceEnabled {
-                    samples = AudioUtils.trimSilence(samples: samples)
-                }
-                if prefs.normalizeAudioEnabled {
-                    samples = AudioUtils.normalizeQuietAudio(samples: samples)
-                }
-
-                // Step 2: Optional neural noise suppression & dereverberation (LocalVQE).
+                let output: TranscriptionOutput
                 var didDenoise = false
-                if prefs.neuralDenoiseEnabled {
-                    do {
-                        samples = try await self.enhancer.enhance(samples)
-                        self.isDenoiserReady = true
-                        self.denoiserError = nil
-                        didDenoise = true
-                    } catch {
-                        // Fall back gracefully to raw preprocessed audio if LocalVQE fails.
-                        self.denoiserError = error.localizedDescription
+
+                if usedStreaming {
+                    // Flush trailing tail audio in exact FIFO order before finalizing the stream.
+                    if !recorded.trailingStreamSamples.isEmpty {
+                        continuation?.yield((
+                            recorded.trailingStreamSamples,
+                            recorded.trailingStreamSampleRate
+                        ))
                     }
+                    continuation?.finish()
+                    let streamHealthy = await (consumerTask?.value ?? false)
+
+                    if streamHealthy {
+                        output = try await self.engine.finishStreamingSession(
+                            trailingSamples: [],
+                            sampleRate: recorded.trailingStreamSampleRate,
+                            audioDuration: recorded.duration,
+                            appendTrailingSpace: false
+                        )
+                    } else {
+                        // Fallback if the live stream failed mid-utterance.
+                        output = try await self.engine.transcribe(
+                            samples16k: recorded.samples16k,
+                            appendTrailingSpace: false
+                        )
+                    }
+                } else {
+                    var samples = recorded.samples16k
+
+                    // Step 1: Fast audio preprocessing (trim dead air + gentle normalization).
+                    if prefs.trimSilenceEnabled {
+                        samples = AudioUtils.trimSilence(samples: samples)
+                    }
+                    if prefs.normalizeAudioEnabled {
+                        samples = AudioUtils.normalizeQuietAudio(samples: samples)
+                    }
+
+                    // Step 2: Optional neural noise suppression & dereverberation (LocalVQE).
+                    if prefs.neuralDenoiseEnabled {
+                        do {
+                            samples = try await self.enhancer.enhance(samples)
+                            self.isDenoiserReady = true
+                            self.denoiserError = nil
+                            didDenoise = true
+                        } catch {
+                            self.denoiserError = error.localizedDescription
+                        }
+                    }
+
+                    // Step 3: Core ML Apple Neural Engine batch transcription (+ CTC vocab boosting).
+                    output = try await self.engine.transcribe(
+                        samples16k: samples,
+                        appendTrailingSpace: false
+                    )
                 }
 
-                // Step 3: Core ML Apple Neural Engine transcription.
-                let output = try await self.engine.transcribe(
-                    samples16k: samples,
-                    appendTrailingSpace: false
-                )
+                self.livePartialTranscript = ""
 
                 let rawText = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !rawText.isEmpty else {
@@ -486,6 +667,8 @@ public final class DictationCoordinator {
                     processingTime: output.processingTime,
                     cleanupTime: refined.cleanupTime,
                     denoised: didDenoise,
+                    streamed: output.streamed,
+                    boostedTerms: output.boostedTerms,
                     cleanupMode: refined.usedMode,
                     createdAt: Date()
                 )
@@ -500,7 +683,8 @@ public final class DictationCoordinator {
                     try await TextInjector.inject(finalText, mode: prefs.outputMode)
                     self.state = .idle
                     self.playFeedbackSound("Pop", volume: 0.3)
-                    self.showNotice(.success, "Typed · \(record.latencyLabel)", duration: 1.1)
+                    let badge = output.streamed ? "Live · \(record.latencyLabel)" : "Typed · \(record.latencyLabel)"
+                    self.showNotice(.success, badge, duration: 1.1)
                 } else {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(finalText, forType: .string)
@@ -514,12 +698,21 @@ public final class DictationCoordinator {
                     )
                 }
             } catch {
+                self.livePartialTranscript = ""
                 self.state = .idle
                 self.lastError = error.localizedDescription
                 self.playFeedbackSound("Basso", volume: 0.35)
                 self.showNotice(.error, error.localizedDescription, duration: 3.5)
             }
         }
+    }
+
+    private func teardownStreamingSession() {
+        streamingContinuation?.finish()
+        streamingContinuation = nil
+        streamingConsumerTask?.cancel()
+        streamingConsumerTask = nil
+        isCurrentUtteranceStreaming = false
     }
 
     private func pushAudioLevel(_ rawLevel: Float) {

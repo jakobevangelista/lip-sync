@@ -9,6 +9,9 @@ import os
 public struct RecordedAudio: Sendable {
     public let samples16k: [Float]
     public let duration: TimeInterval
+    /// Any remaining un-flushed mono samples since the last `onStreamingChunk` callback.
+    public let trailingStreamSamples: [Float]
+    public let trailingStreamSampleRate: Double
 }
 
 public enum AudioRecorderError: LocalizedError {
@@ -31,14 +34,16 @@ public enum AudioRecorderError: LocalizedError {
     }
 }
 
-/// Captures microphone audio via `AVAudioEngine`, streams live RMS level updates for UI metering,
-/// and resamples the completed recording to 16 kHz mono Float32 for Core ML Parakeet inference.
+/// Captures microphone audio via `AVAudioEngine`, streams live RMS level updates and optional
+/// ordered audio chunks for live streaming ASR, and resamples the completed recording to 16 kHz mono.
 public final class AudioRecorder: @unchecked Sendable {
     private struct CaptureState {
         var isRecording: Bool = false
         var nativeSampleRate: Double = 48_000
         var nativeSamples: [Float] = []
         var alreadyResampledSamples: [Float] = []
+        var pendingStreamSamples: [Float] = []
+        var pendingStreamSampleRate: Double = 48_000
         var startDate: Date?
     }
 
@@ -50,6 +55,7 @@ public final class AudioRecorder: @unchecked Sendable {
 
     public func start(
         preferredDeviceUID: String? = nil,
+        onStreamingChunk: (@Sendable ([Float], Double) -> Void)? = nil,
         onLevel: @escaping @Sendable (Float) -> Void
     ) throws {
         let alreadyActive = lock.withLock { $0.isRecording }
@@ -76,7 +82,6 @@ public final class AudioRecorder: @unchecked Sendable {
         }
 
         let inputFormat = inputNode.outputFormat(forBus: 0)
-
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw AudioRecorderError.invalidInputFormat
         }
@@ -87,6 +92,8 @@ public final class AudioRecorder: @unchecked Sendable {
             state.nativeSamples.removeAll(keepingCapacity: true)
             state.nativeSamples.reserveCapacity(Int(inputFormat.sampleRate * 10))
             state.alreadyResampledSamples.removeAll(keepingCapacity: true)
+            state.pendingStreamSamples.removeAll(keepingCapacity: true)
+            state.pendingStreamSampleRate = inputFormat.sampleRate
             state.startDate = Date()
         }
 
@@ -100,17 +107,43 @@ public final class AudioRecorder: @unchecked Sendable {
 
             let extracted = Self.extractMonoFloat(from: buffer, fallbackConverter: fallbackConverter)
             let level = AudioUtils.normalizedAudioLevel(samples: extracted.samples)
+            let chunkRate = extracted.isAlready16k ? AudioUtils.targetSampleRate : buffer.format.sampleRate
 
-            sampleLock.withLock { state in
-                guard state.isRecording else { return }
+            let readyStreamChunk: ([Float], Double)? = sampleLock.withLock { state in
+                guard state.isRecording else { return nil }
                 if extracted.isAlready16k {
                     state.alreadyResampledSamples.append(contentsOf: extracted.samples)
                 } else {
                     state.nativeSampleRate = buffer.format.sampleRate
                     state.nativeSamples.append(contentsOf: extracted.samples)
                 }
+
+                guard onStreamingChunk != nil else { return nil }
+
+                // If sample rate unexpectedly changes mid-stream, flush previous chunk first.
+                if !state.pendingStreamSamples.isEmpty && state.pendingStreamSampleRate != chunkRate {
+                    let flushed = (state.pendingStreamSamples, state.pendingStreamSampleRate)
+                    state.pendingStreamSamples = extracted.samples
+                    state.pendingStreamSampleRate = chunkRate
+                    return flushed
+                }
+
+                state.pendingStreamSampleRate = chunkRate
+                state.pendingStreamSamples.append(contentsOf: extracted.samples)
+
+                // Emit ~0.35 s chunks so streaming ASR updates smoothly without excessive overhead.
+                let chunkTarget = max(1_600, Int(chunkRate * 0.35))
+                if state.pendingStreamSamples.count >= chunkTarget {
+                    let chunk = state.pendingStreamSamples
+                    state.pendingStreamSamples.removeAll(keepingCapacity: true)
+                    return (chunk, chunkRate)
+                }
+                return nil
             }
 
+            if let (chunk, rate) = readyStreamChunk {
+                onStreamingChunk?(chunk, rate)
+            }
             onLevel(level)
         }
 
@@ -137,17 +170,22 @@ public final class AudioRecorder: @unchecked Sendable {
             native: [Float],
             nativeRate: Double,
             resampled: [Float],
+            trailingStream: [Float],
+            trailingStreamRate: Double,
             elapsed: TimeInterval
         ) in
             state.isRecording = false
             let native = state.nativeSamples
             let rate = state.nativeSampleRate
             let resampled = state.alreadyResampledSamples
+            let trailing = state.pendingStreamSamples
+            let trailingRate = state.pendingStreamSampleRate
             let elapsed = state.startDate.map { Date().timeIntervalSince($0) } ?? 0
             state.nativeSamples.removeAll(keepingCapacity: false)
             state.alreadyResampledSamples.removeAll(keepingCapacity: false)
+            state.pendingStreamSamples.removeAll(keepingCapacity: false)
             state.startDate = nil
-            return (native, rate, resampled, elapsed)
+            return (native, rate, resampled, trailing, trailingRate, elapsed)
         }
 
         let samples16k: [Float]
@@ -162,7 +200,9 @@ public final class AudioRecorder: @unchecked Sendable {
         let audioDuration = Double(samples16k.count) / AudioUtils.targetSampleRate
         return RecordedAudio(
             samples16k: samples16k,
-            duration: max(audioDuration, snapshot.elapsed)
+            duration: max(audioDuration, snapshot.elapsed),
+            trailingStreamSamples: snapshot.trailingStream,
+            trailingStreamSampleRate: snapshot.trailingStreamRate
         )
     }
 
@@ -177,6 +217,7 @@ public final class AudioRecorder: @unchecked Sendable {
             state.isRecording = false
             state.nativeSamples.removeAll(keepingCapacity: false)
             state.alreadyResampledSamples.removeAll(keepingCapacity: false)
+            state.pendingStreamSamples.removeAll(keepingCapacity: false)
             state.startDate = nil
         }
     }

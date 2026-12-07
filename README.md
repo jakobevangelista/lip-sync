@@ -8,7 +8,8 @@ A lightweight, native macOS menu-bar dictation app that syncs your voice straigh
 
 ## Features
 
-- **100% local & private on the Apple Neural Engine** via [FluidAudio](https://github.com/FluidInference/FluidAudio) Core ML builds of NVIDIA Parakeet TDT models — sub-200ms transcription latency on Apple Silicon with minimal CPU/GPU draw.
+- **Live streaming on the Apple Neural Engine** via [FluidAudio](https://github.com/FluidInference/FluidAudio): **Parakeet Unified 0.6B** transcribes continuously while you speak with a live rolling preview in the HUD, so even multi-minute dictations finish immediately when you stop.
+- **Decoder-level acoustic vocabulary boosting**: NVIDIA's **CTC 110M** word spotter scores your custom project names, libraries, and jargon directly against audio log-probabilities on both live streaming and batch models.
 - **Global shortcuts** via Carbon `RegisterEventHotKey`: `⌘⇧S` to start/stop dictation (consumes the shortcut cleanly so foreground apps don't open Save As; supports both Toggle and Push-to-Talk modes, plus `Esc` to cancel) and `⌥⌘⇧S` to toggle History & Settings from anywhere.
 - **Direct keyboard typing** via `CGEvent` Unicode keystrokes (without touching your clipboard), plus an optional instant clipboard-paste mode that preserves and restores your clipboard.
 - **Non-activating floating HUD** with real-time mic waveform bars that never steals focus from the window you're typing into.
@@ -16,7 +17,8 @@ A lightweight, native macOS menu-bar dictation app that syncs your voice straigh
 - **Transcript cleanup**: Instant 0 ms filler/stutter cleanup, optional macOS 26 **Apple Intelligence** (`FoundationModels`) on-device rewrite, and custom word replacements (e.g., `lip sync → LipSync`, `t3 code → T3 Code`).
 - **Persistent History & Settings window**: Searchable history saved to `~/Library/Application Support/LipSync/history.json` with raw vs cleaned inspection, model cache management, and Launch at Login.
 - **Switchable lightweight models** right from the menu bar:
-  - **Parakeet Ultra** *(default, ~595 MB)* — post-trained NVIDIA Parakeet TDT 0.6B v3; best overall accuracy (2.13% LibriSpeech clean) across 25 languages at ~125× real-time on ANE.
+  - **Parakeet Unified (Live)** *(default, ~600 MB)* — NVIDIA Parakeet Unified 0.6B (int8 ANE); streams continuously while you talk with punctuation & capitalization.
+  - **Parakeet Ultra** *(~630 MB)* — post-trained NVIDIA Parakeet TDT 0.6B v3; best batch accuracy (2.13% LibriSpeech clean) across 25 languages at ~125× real-time on ANE.
   - **Bark 3.0 Clean** *(~410 MB)* — English dictation post-training of Parakeet v3 that automatically strips filler words ("um", "uh"), false starts, and repeats.
   - **Phonon-2.5** *(~358 MB)* — ultra-compact multilingual Parakeet v3-family checkpoint (~159× real-time on ANE).
   - **Parakeet TDT v3** *(~480 MB)* — classic NVIDIA Parakeet TDT 0.6B v3.
@@ -37,9 +39,9 @@ First launch will download the selected Core ML model into `~/Library/Applicatio
 Verify the Core ML / Apple Neural Engine pipeline directly from the terminal:
 
 ```sh
-say -o /tmp/lipsync-test.wav --data-format=LEF32@16000 "Testing LipSync on the Apple Neural Engine."
-./build/LipSync.app/Contents/MacOS/LipSync --self-test /tmp/lipsync-test.wav
-./build/LipSync.app/Contents/MacOS/LipSync --self-test /tmp/lipsync-test.wav --denoise
+say -o /tmp/lipsync-test.wav --data-format=LEF32@16000 "Testing LipSync live streaming with Inngest and T3 Code on the Apple Neural Engine."
+./build/LipSync.app/Contents/MacOS/LipSync --self-test /tmp/lipsync-test.wav --model parakeet-unified --vocab "LipSync:lip sync;Inngest:in gist,ingest;T3 Code:t three code"
+./build/LipSync.app/Contents/MacOS/LipSync --self-test /tmp/lipsync-test.wav --model parakeet-ultra --denoise
 ```
 
 ## Layout
